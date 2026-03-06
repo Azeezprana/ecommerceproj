@@ -1,0 +1,13 @@
+# Block all bots from accessing landing page and scripts
+User-agent: *
+Disallow: /landing
+Disallow: /js/landing-script.js
+Disallow: /scripts/
+Disallow: /api/
+Disallow: /admin/
+
+# Allow all other content
+Allow: /
+
+# Optional: Add sitemap link for search engines
+Sitemap: https://pranago.com/nrtcfreshtwo/sitemap.xml

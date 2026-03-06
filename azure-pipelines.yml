@@ -1,0 +1,105 @@
+trigger:
+- dev
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+
+# --------------------------------------------
+# 1) Install PHP 8.2
+# --------------------------------------------
+- task: Bash@3
+  displayName: Install PHP 8.2
+  inputs:
+    targetType: inline
+    script: |
+      sudo apt-get update
+      sudo add-apt-repository ppa:ondrej/php -y
+      sudo apt-get update
+
+      sudo apt-get install -y \
+        php8.2 \
+        php8.2-cli \
+        php8.2-common \
+        php8.2-mysql \
+        php8.2-mbstring \
+        php8.2-xml \
+        php8.2-curl \
+        php8.2-zip \
+        php8.2-gd \
+        php8.2-intl
+
+      sudo update-alternatives --set php /usr/bin/php8.2
+      php -v
+
+# --------------------------------------------
+# 2) Install Composer
+# --------------------------------------------
+- task: Bash@3
+  displayName: Install Composer
+  inputs:
+    targetType: inline
+    script: |
+      curl -sS https://getcomposer.org/installer | php
+      sudo mv composer.phar /usr/local/bin/composer
+      composer --version
+
+# --------------------------------------------
+# 3) Install Dependencies (PRODUCTION SAFE)
+# --------------------------------------------
+- task: Bash@3
+  displayName: Composer Install (Prod)
+  inputs:
+    targetType: inline
+    script: |
+      composer install \
+        --no-dev \
+        --prefer-dist \
+        --optimize-autoloader \
+        --no-interaction \
+        --no-progress
+
+# --------------------------------------------
+# 4) Laravel Cleanup (SAFE ONLY – .env untouched)
+# --------------------------------------------
+- task: Bash@3
+  displayName: Laravel Cleanup
+  inputs:
+    targetType: inline
+    script: |
+      php artisan config:clear || true
+      php artisan route:clear || true
+      php artisan view:clear || true
+
+# --------------------------------------------
+# 5) Ensure startup.sh is executable (CRITICAL)
+# --------------------------------------------
+- task: Bash@3
+  displayName: Ensure startup.sh executable
+  inputs:
+    targetType: inline
+    script: |
+      chmod +x startup.sh
+      ls -l startup.sh
+
+# --------------------------------------------
+# 6) Create ZIP Artifact
+# --------------------------------------------
+- task: ArchiveFiles@2
+  displayName: Create Artifact
+  inputs:
+    rootFolderOrFile: $(Build.SourcesDirectory)
+    includeRootFolder: false
+    archiveType: zip
+    archiveFile: $(Build.ArtifactStagingDirectory)/php-app.zip
+    replaceExistingArchive: true
+
+# --------------------------------------------
+# 7) Publish Artifact
+# --------------------------------------------
+- task: PublishBuildArtifacts@1
+  displayName: Publish Artifact
+  inputs:
+    pathtoPublish: $(Build.ArtifactStagingDirectory)/php-app.zip
+    artifactName: drop

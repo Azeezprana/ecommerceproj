@@ -1,0 +1,15 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls",
+      "delegate_permission/common.get_login_creds"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.customer.nrtc",
+      "sha256_cert_fingerprints": [
+        "E0:46:23:F0:A3:56:09:37:1E:BE:F3:B6:A5:4B:A7:61:28:A8:76:38:28:2E:D0:34:74:A8:FD:0B:0B:62:0B:F2"
+      ]
+    }
+  }
+]
