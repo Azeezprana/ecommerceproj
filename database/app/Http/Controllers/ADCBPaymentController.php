@@ -1,0 +1,717 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\CPU\CartManager;
+use App\CPU\Convert;
+use App\CPU\Helpers;
+use App\CPU\OrderManager;
+use Brian2694\Toastr\Facades\Toastr;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
+use Illuminate\Support\Facades\Log;
+use App\Model\Order;
+use Illuminate\Support\Facades\DB;
+use App\Model\AdcbPaymentTransactions;
+use App\Model\Cart;
+use App\CPU\BackEndHelper;
+use App\Model\ShippingAddress;
+use App\Model\CartShipping;
+use App\Model\WalletTransaction;
+use App\User;
+use Session;
+
+class ADCBPaymentController extends Controller
+{
+    private $base_url;
+    private $app_key;
+    private $app_secret;
+
+    public function __construct()
+    {
+        $config=\App\CPU\Helpers::get_business_settings('adcb');
+        // You can import it from your Database
+        $hyperpay_app_key = $config['api_key']; // hyperpay Merchant API APP KEY
+        $hyperpay_app_secret = $config['api_secret']; // hyperpay Merchant API APP SECRET
+        $hyperpay_base_url = ($config['environment'] == 'live') ? 'https://prod.emea.api.fiservapps.com/exp/v1/checkouts' : 'https://prod.emea.api.fiservapps.com/sandbox/exp/v1/checkouts';
+        $hyperpay_order_base_url = ($config['environment'] == 'live') ? 'https://prod.emea.api.fiservapps.com/ipp/payments-gateway/v2/orders/' : 'https://prod.emea.api.fiservapps.com/sandbox/ipp/payments-gateway/v2/orders/';
+
+        $this->app_key = $hyperpay_app_key;
+        $this->app_secret = $hyperpay_app_secret;
+        $this->base_url = $hyperpay_base_url;
+        $this->order_base_url = $hyperpay_order_base_url;
+    }
+    
+    
+    
+    
+    
+    public function createHyperpayCheckout()
+    {
+        try {
+            $user = Helpers::get_customer();
+            
+            $address_id = session('address_id') ? session('address_id') : null;
+            $billing_address_id = session('billing_address_id') ? session('billing_address_id') : null;
+            
+            $address  = ShippingAddress::find($address_id);
+            $orderUID = 100000 + Order::all()->count() + 1;
+            if (Order::find($orderUID)) {
+                $orderUID = Order::orderBy('id', 'DESC')->first()->id + 1;
+            }
+    
+            // Order ID logic
+            $latestOrder = DB::table('adcb_payment_transactions')->orderBy('transaction_ref', 'DESC')->first();
+            $order_id = $latestOrder ? ($latestOrder->transaction_ref + 1) : 100000001;
+            
+           // Cart calculations
+            $discount = session()->has('coupon_discount') ? session('coupon_discount') : 0;
+            $cart_total = round(BackEndHelper::usd_to_currency(CartManager::cart_grand_total()) - $discount, 2);
+
+            $cart_count = Cart::where('customer_id', $user->id)->count();
+            $productQty = DB::table('carts')->where('customer_id', $user->id)->sum('quantity');
+    
+            // Clear & set session data
+            session()->forget(['temp_order_id', 'product_qty', 'cart_details', 'no_of_items']);
+            session()->put([
+                'product_qty' => $productQty,
+                'no_of_items' => $cart_count,
+                'cart_details' => CartManager::get_cart(),
+                'temp_order_id' => $order_id
+            ]);
+    
+            // Generate security parameters
+            $clientRequestId = Str::uuid()->toString();
+            $timestamp = round(microtime(true) * 1000);
+            
+    
+            // Request payload
+            $requestBody = [
+                "storeId" => "811676308751",
+                "transactionType" => "SALE",
+                "transactionOrigin" => "ECOM",
+                "transactionAmount" => [
+                    "total" => $cart_total,
+                    "currency" => "AED"
+                ],
+                "checkoutSettings" => [
+                   // "webHooksUrl" => env('APP_URL') . '/adcb/sucess-callback?adcb_order_id=' . $order_id,
+                      //"webHooksUrl" => env('APP_URL') . '/adcb/sucess-callback?adcb_order_id=' . $order_id,
+                    "webHooksUrl" => env('APP_URL') . '/adcb/sucess-callback-webhook?adcb_order_id=' . $order_id,
+                    "redirectBackUrls" => [
+                        "successUrl" => env('APP_URL') . '/adcb/sucess-callback?adcb_order_id=' . $order_id,
+                        "failureUrl" => env('APP_URL') . '/adcb/failure-callback?adcb_order_id=' . $order_id,
+                    ]
+                ],
+                "order" => [
+                    "orderId" => (string) $order_id,
+                    "orderDetails" => [
+                        "invoiceNumber" => (string) $orderUID,
+                    ],
+                    "billing" => [
+                         "person" => [
+                             "firstName" => (string) $user->f_name ?? '',
+                             "lastName"  => (string)  $user->l_name ?? ''
+                        ],
+                        "contact" => [
+                            "mobilePhone"  => (string) $user->phone ?? '',
+                            "email"       => (string)  $user->email ?? ''
+                        ],
+                        "address"  => [
+                            "address1" => $address ? ($address->address_type ?? "").' '.($address->area ?? "") : '',
+                            "city"  => $address ? ($address->city ?? "" ):'',
+                            "country"  => $address ? ($address->country ?? "") : '',
+                            "postalCode" => $address ? ($address->zip ?? "") : ''
+                            // "address1" => 'ADU DUBAI',
+                            // "city"  => 'DUBAI',
+                            // "country"  => 'AE',
+                            // "postalCode" => '000007'
+                        ]
+                    ]
+                ]
+            ];
+            
+            $jsonRequestBody = json_encode($requestBody, JSON_UNESCAPED_SLASHES);
+            $rawSignature = $this->app_key . $clientRequestId . $timestamp . $jsonRequestBody;
+            $messageSignature = base64_encode(hash_hmac('sha256', $rawSignature, $this->app_secret, true));
+            
+            // Store transaction in DB
+            DB::table('adcb_payment_transactions')->insert([
+                'customer_id'        => $user->id ?? null,
+                'order_id'           => $order_id,
+                'store_id'           => '811676308751',
+                'timeStamp'          => $timestamp,
+                'client_request_id'  => $clientRequestId,
+                'payment_method'     => 'ADCB',
+                'transaction_ref'    => $order_id,
+                'order_status'       => 'pending',
+                'log_details'        => '',
+                'order_amount'       => $cart_total,
+                'transaction_status' => 'N',
+                'created_at'         => now(),
+                'updated_at'         => now(),
+                'no_of_items'        => $cart_count,
+                'product_qty'        => $productQty,
+                'cart_details'       => CartManager::get_cart(),
+                'raw_signature'      => $rawSignature,
+                'message_signature'  => $messageSignature,
+                'address_id'         => $address_id,
+                'billing_address_id' => $billing_address_id,
+            ]);
+    
+            // cURL request
+            $curl = curl_init();
+            curl_setopt_array($curl, [
+                CURLOPT_URL => $this->base_url,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_TIMEOUT => 30,
+                CURLOPT_CUSTOMREQUEST => 'POST',
+                CURLOPT_POSTFIELDS => json_encode($requestBody, JSON_UNESCAPED_SLASHES),
+                CURLOPT_HTTPHEADER => [
+                    'Content-Type: application/json',
+                    "Api-Key: {$this->app_key}",
+                    "Client-Request-Id: $clientRequestId",
+                    "Timestamp: $timestamp",
+                    "Message-Signature: $messageSignature"
+                ],
+            ]);
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB Checkout Body Request: " . json_encode($requestBody, true) . PHP_EOL, 3, 'adcbPaymentLog.txt');
+            $response = curl_exec($curl);
+            $httpCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+            curl_close($curl);
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB Checkout response: " . $response . PHP_EOL, 3, 'adcbPaymentLog.txt');
+            // Handle response
+            if ($httpCode == 200 || $httpCode == 201) {
+                $responseData = json_decode($response, true);
+                if (!empty($responseData['checkout']['checkoutId']) && !empty($responseData['checkout']['redirectionUrl'])) {
+                    $checkout = $responseData['checkout'];
+    
+                    DB::table('adcb_payment_transactions')
+                        ->where('transaction_ref', $order_id)
+                        ->update([
+                            'checkout_url' => $checkout['redirectionUrl'],
+                            'checkout_id' => $checkout['checkoutId']
+                        ]);
+    
+                    session()->put('adcb_checkout_Id', $checkout['checkoutId']);
+                    session()->put('adcb_order_id', $order_id);
+    
+                    return redirect($checkout['redirectionUrl']);
+                }
+    
+                Toastr::error('Invalid response from ADCB.');
+                return back();
+            }
+    
+            // Handle errors
+            session()->forget(['adcb_order_id', 'temp_order_id']);
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB Checkout error: " . $response . PHP_EOL, 3, 'adcbPaymentLog.txt');
+            Log::error("ADCB Checkout Error ($httpCode): " . $response);
+            Toastr::error($response);
+            return back();
+        } catch (\Exception $ex) {
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB Checkout error: " . $ex->getMessage() . PHP_EOL, 3, 'adcbPaymentLog.txt');
+            session()->forget(['adcb_order_id', 'temp_order_id']);
+            Log::error('ADCB Checkout Error: ' . $ex->getMessage());
+            return back()->withErrors($ex->getMessage());
+        }
+    }
+
+    
+    
+    public function success_callback(Request $request)
+    {
+        $callback = 'success callback started';
+        error_log("[" . date('Y-m-d H:i:s') . "] ADCB: $callback" . PHP_EOL, 3, 'adcbPaymentLog.txt');
+        $ord_txn_id = $request->adcb_order_id ?? session()->get('adcb_order_id');
+        error_log("[" . date('Y-m-d H:i:s') . "] ADCB: Order Transaction ID Retrieved: " . ($ord_txn_id ?? 'NULL') . PHP_EOL, 3, 'adcbPaymentLog.txt');
+        if (!$ord_txn_id) {
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB: Missing transaction ID. Redirecting to payment fail." . PHP_EOL, 3, 'adcbPaymentLog.txt');
+            return redirect()->route('payment-fail');
+        }
+        $temp_tran_data = DB::table('adcb_payment_transactions')->where('transaction_ref', $ord_txn_id)->first();
+        session()->put('customer_id', $temp_tran_data->customer_id);
+        session()->put('address_id', $temp_tran_data->address_id);
+        session()->put('billing_address_id', $temp_tran_data->billing_address_id);
+        if (!$temp_tran_data) {
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB: No transaction found for transaction_ref: $ord_txn_id" . PHP_EOL, 3, 'adcbPaymentLog.txt');
+        } else {
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB: Fetched transaction data: " . json_encode($temp_tran_data) . PHP_EOL, 3, 'adcbPaymentLog.txt');
+        }
+        $order_ids = [];
+        $unique_id = OrderManager::gen_unique_id();
+        error_log("[" . date('Y-m-d H:i:s') . "] ADCB: Unique Order Group ID generated: $unique_id" . PHP_EOL, 3, 'adcbPaymentLog.txt');
+        $cart_group_ids = CartManager::get_cart_group_ids();
+        error_log("[" . date('Y-m-d H:i:s') . "] ADCB: Cart Group IDs: " . json_encode($cart_group_ids) . PHP_EOL, 3, 'adcbPaymentLog.txt');
+        foreach ($cart_group_ids as $group_id) {
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB: Processing Group ID: $group_id" . PHP_EOL, 3, 'adcbPaymentLog.txt');
+            $cart = Cart::where('cart_group_id', $group_id)->first();
+            session()->put('self_shipping_type', 'delivery');
+            $CartShipping = CartShipping::where('cart_group_id', $group_id)->first();
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB: Cart Shipping Details for $group_id: " . json_encode($CartShipping) . PHP_EOL, 3, 'adcbPaymentLog.txt');
+            $data = [
+                'payment_method' => 'adcb',
+                'order_status' => 'confirmed',
+                'payment_status' => 'paid',
+                'transaction_ref' => 'ADCB_' . $ord_txn_id,
+                'order_group_id' => $unique_id,
+                'cart_group_id' => $group_id,
+                'order_from' => session()->get('order_from', 'web'),
+                'delivery_date' => $CartShipping['delivery_date'] ?? null,
+                'time_slot_id' => $CartShipping['time_slot_id'] ?? null,
+            ];
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB: Order Data for Group $group_id: " . json_encode($data) . PHP_EOL, 3, 'adcbPaymentLog.txt');
+            $order_id = OrderManager::generate_order($data);
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB: Order Created - ID: $order_id for Group ID: $group_id" . PHP_EOL, 3, 'adcbPaymentLog.txt');
+            array_push($order_ids, $order_id);
+        }
+        $update = DB::table('adcb_payment_transactions')
+            ->where('transaction_ref', $ord_txn_id)
+            ->update([
+                'order_status' => 'confirmed',
+                'transaction_status' => 'Y',
+                'updated_at' => now(),
+                'log_details' => 'Payment Success'
+            ]);
+        error_log("[" . date('Y-m-d H:i:s') . "] ADCB: Transaction updated with status for transaction_ref: $ord_txn_id. Update result: " . ($update ? 'SUCCESS' : 'FAIL') . PHP_EOL, 3, 'adcbPaymentLog.txt');
+        error_log("[" . date('Y-m-d H:i:s') . "] ADCB: Final Order IDs: " . json_encode($order_ids) . PHP_EOL, 3, 'adcbPaymentLog.txt');
+        CartManager::cart_clean();
+        error_log("[" . date('Y-m-d H:i:s') . "] ADCB: Cart cleaned" . PHP_EOL, 3, 'adcbPaymentLog.txt');
+        if (session()->has('payment_mode') && session('payment_mode') == 'app') {
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB: Redirecting to payment-success route (App)" . PHP_EOL, 3, 'adcbPaymentLog.txt');
+            return redirect()->route('payment-success');
+        }
+        error_log("[" . date('Y-m-d H:i:s') . "] ADCB: Showing order complete view (Web)" . PHP_EOL, 3, 'adcbPaymentLog.txt');
+        return view(VIEW_FILE_NAMES['order_complete']);
+    }
+    
+ public function success_callback_old_uday(Request $request)
+{
+    $callback = 'success callback started';
+    error_log("[" . date('Y-m-d H:i:s') . "] ADCB: $callback" . PHP_EOL, 3, 'adcbPaymentLog.txt');
+
+    $ord_txn_id = $request->adcb_order_id ?? session()->get('adcb_order_id');
+    error_log("[" . date('Y-m-d H:i:s') . "] ADCB: Order Transaction ID Retrieved: " . ($ord_txn_id ?? 'NULL') . PHP_EOL, 3, 'adcbPaymentLog.txt');
+
+    if (!$ord_txn_id) {
+            return redirect()->route('payment-fail');
+        }
+        
+        // Get current cart and stored cart details, ignoring `updated_at`
+        $current_cart = json_decode(json_encode(CartManager::get_cart()), true);
+        $session_cart = json_decode(json_encode(session()->get('cart_details')), true);
+        foreach ($current_cart as &$item) {
+            unset($item['updated_at']);
+        }
+        foreach ($session_cart as &$item) {
+            unset($item['updated_at']);
+        }
+        
+        
+        
+        // Check if cart details match after filtering out `updated_at`
+        if ($current_cart !== $session_cart) {
+            
+            $order_id = session()->get('temp_order_id');
+            $order_status = 'Failed';
+    
+            DB::table('adcb_payment_transactions')
+                ->where('transaction_ref', $ord_txn_id)
+                ->update([
+                    'order_status' => 'failed',
+                    'log_details' => 'Due to Products Mismatched: ' . json_encode($current_cart),
+                    'transaction_status' => 'N',
+                    'updated_at' => now(),
+                ]);
+            
+            session()->forget(['adcb_order_id', 'temp_order_id']);
+            error_log("[" . date('Y-m-d H:i:s') . "] Hyperpay Checkout error: Due to Products Mismatched: " .  json_encode($current_cart) . PHP_EOL, 3, 'adcbPaymentLog.txt');
+            if (auth('customer')->check()) {
+                Toastr::error('Payment failed.');
+                return redirect('/');
+            }
+            return response()->json(['message' => 'Payment failed'], 403);
+            // if (session('payment_mode') === 'app') {
+            //     return redirect()->route('payment-fail');
+            // }
+    
+            // return view('web-views.hdfc-payment-failed', compact('tracking_id', 'order_id', 'order_status'));
+        }
+        
+        // Generate a unique order group ID
+        $order_ids = [];
+        $unique_id = OrderManager::gen_unique_id();
+        
+        foreach (CartManager::get_cart_group_ids() as $group_id) {
+            $cart = Cart::where('cart_group_id', $group_id)->first();
+            session()->put('self_shipping_type', isset($cart->self_shipping_type) ? $cart->self_shipping_type : 'delivery');
+            $CartShipping = CartShipping::where('cart_group_id', $group_id)->first();
+            $data = [
+                'payment_method' => 'adcb',
+                'order_status' => 'confirmed',
+                'payment_status' => 'paid',
+                'transaction_ref' => 'ADCB_' . $ord_txn_id ?? null,
+                'order_group_id' => $unique_id,
+                'cart_group_id' => $group_id,
+                'order_from'    => session()->has('order_from') ? session()->get('order_from') : 'web',
+                'delivery_date' => $CartShipping['delivery_date']??null,
+                'time_slot_id' => $CartShipping['time_slot_id']??null,
+            ];
+            
+            $order_id = OrderManager::generate_order($data);
+            array_push($order_ids, $order_id);
+        }
+        // CartManager::cart_clean();
+    
+        // Update transaction status
+        DB::table('adcb_payment_transactions')
+            ->where('transaction_ref', $ord_txn_id)
+            ->update([
+                'order_status' => 'confirmed',
+                'transaction_status' => 'Y',
+                'updated_at' => now(),
+                'log_details' => 'Payment Success'
+            ]);
+    
+        session()->forget(['adcb_order_id', 'temp_order_id', 'order_from']);
+        CartManager::cart_clean();
+         
+    if (session()->has('payment_mode') && session('payment_mode') == 'app') {
+        error_log("[" . date('Y-m-d H:i:s') . "] ADCB: Redirecting to payment-success route (App)" . PHP_EOL, 3, 'adcbPaymentLog.txt');
+        return redirect()->route('payment-success');
+    }
+
+    error_log("[" . date('Y-m-d H:i:s') . "] ADCB: Showing order complete view (Web)" . PHP_EOL, 3, 'adcbPaymentLog.txt');
+    return view(VIEW_FILE_NAMES['order_complete']);
+}
+
+
+
+    
+    public function failure_callback(Request $request)
+    {
+        $callback = 'failure callback';
+        error_log("[" . date('Y-m-d H:i:s') . "] ADCB Checkout response: " . $callback . PHP_EOL, 3, 'adcbPaymentLog.txt');
+    
+        if ($request->has('adcb_order_id')) {
+            $ord_txn_id = $request->adcb_order_id;
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB Order ID from request: " . $ord_txn_id . PHP_EOL, 3, 'adcbPaymentLog.txt');
+        } else {
+            $ord_txn_id = session()->get('adcb_order_id');
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB Order ID from session: " . $ord_txn_id . PHP_EOL, 3, 'adcbPaymentLog.txt');
+        }
+    
+        if (!$ord_txn_id) {
+            error_log("[" . date('Y-m-d H:i:s') . "] Order transaction ID missing. Redirecting to payment fail page." . PHP_EOL, 3, 'adcbPaymentLog.txt');
+            return redirect()->route('payment-fail');
+        }
+    
+        $order_id = $ord_txn_id;
+        $order_status = 'Failed';
+    
+        // Log transaction update attempt
+        error_log("[" . date('Y-m-d H:i:s') . "] Updating transaction as failed in DB for transaction_ref: " . $ord_txn_id . PHP_EOL, 3, 'adcbPaymentLog.txt');
+    
+        DB::table('adcb_payment_transactions')
+            ->where('transaction_ref', $ord_txn_id)
+            ->update([
+                'order_status' => 'failed',
+                'log_details' => 'Payment Failure',
+                'transaction_status' => 'N',
+                'updated_at' => now(),
+            ]);
+    
+        // Clear session values
+        session()->forget(['adcb_order_id', 'temp_order_id']);
+        error_log("[" . date('Y-m-d H:i:s') . "] Session cleared for ADCB order." . PHP_EOL, 3, 'adcbPaymentLog.txt');
+    
+        if (auth('customer')->check()) {
+            error_log("[" . date('Y-m-d H:i:s') . "] Customer is authenticated. Redirecting to homepage with error toast." . PHP_EOL, 3, 'adcbPaymentLog.txt');
+            Toastr::error('Payment failed.');
+            return redirect('/');
+        }
+    
+        if (session('payment_mode') === 'app') {
+            error_log("[" . date('Y-m-d H:i:s') . "] Payment mode is app. Redirecting to app payment-fail route." . PHP_EOL, 3, 'adcbPaymentLog.txt');
+            return redirect()->route('payment-fail');
+        }
+    
+        error_log("[" . date('Y-m-d H:i:s') . "] Payment failed fallback response for unknown case." . PHP_EOL, 3, 'adcbPaymentLog.txt');
+        return response()->json(['message' => 'Payment failed'], 403);
+    }
+    
+    public function get_order_details_callback($orderId){
+        try{
+            $apiKey = $this->app_key;
+            $secret = $this->app_secret;
+            $clientRequestId = Str::uuid()->toString();
+            $timestamp = round(microtime(true) * 1000);
+            $rawSignature = $apiKey . $clientRequestId . $timestamp;
+            $messageSignature = base64_encode(hash_hmac('sha256', $rawSignature, $secret, true));
+            $curl = curl_init();
+            curl_setopt_array($curl, [
+                CURLOPT_URL => $this->order_base_url . $orderId,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_HTTPHEADER => [
+                    "Api-Key: $apiKey",
+                    "Client-Request-Id: $clientRequestId",
+                    "Timestamp: $timestamp",
+                    "Message-Signature: $messageSignature",
+                    "Content-Type: application/json"
+                ],
+            ]);
+            $response = curl_exec($curl);
+            curl_close($curl);
+            error_log("[" . date('Y-m-d H:i:s') . "] Hyperpay Checkout response:  " .  json_encode($response) . PHP_EOL, 3, 'adcbOrderDetailsPaymentLog.txt');
+            return $response;
+            
+        } catch(\Exception $ex){
+            error_log("[" . date('Y-m-d H:i:s') . "] Hyperpay Checkout error:  " .  $ex->getMessage() . PHP_EOL, 3, 'adcbOrderDetailsPaymentLog.txt');
+            return $ex->getMessage();
+        }
+        
+    }
+    
+    
+    public function createADCBWalletCheckout(Request $request){
+        
+        try {
+           
+            if($request->has('customer_id')){
+                $user =  User::find($request->customer_id);
+            }else{
+                $user = Helpers::get_customer();
+            }
+            $amount = $request['amount'] ?? 0 ;
+            $latestOrder = DB::table('adcb_wallet_payment_transactions')->orderBy('transaction_ref', 'DESC')->first();
+            $order_id = $latestOrder ? ($latestOrder->transaction_ref + 1) : 200000001;
+            session()->forget(['temp_wallet_order_id']);
+            session()->put([
+                 'temp_wallet_order_id' => $order_id,
+                 'temp_wallet_adcb_amount' =>  $amount
+            ]);
+            
+            // Generate security parameters
+            $clientRequestId = Str::uuid()->toString();
+            $timestamp = round(microtime(true) * 1000);
+            
+            
+            // Request payload
+            $requestBody = [
+                "storeId" => "811676308751",
+                "transactionType" => "SALE",
+                "transactionOrigin" => "ECOM",
+                "transactionAmount" => [
+                    "total" => (double) $amount,
+                    "currency" => "AED"
+                ],
+                "checkoutSettings" => [
+                    "webHooksUrl" => env('APP_URL') . '/adcb/sucess-wallet-callback',
+                    "redirectBackUrls" => [
+                        "successUrl" => env('APP_URL') . '/adcb/sucess-wallet-callback',
+                        "failureUrl" => env('APP_URL') . '/adcb/failure-wallet-callback',
+                    ]
+                ],
+                "order" => [
+                    "orderId" => (string) $order_id
+                ]
+            ];
+            
+            $jsonRequestBody = json_encode($requestBody, JSON_UNESCAPED_SLASHES);
+            $rawSignature = $this->app_key . $clientRequestId . $timestamp . $jsonRequestBody;
+            $messageSignature = base64_encode(hash_hmac('sha256', $rawSignature, $this->app_secret, true));
+            
+            // Store transaction in DB
+            DB::table('adcb_wallet_payment_transactions')->insert([
+                'customer_id'        => $user->id ?? null,
+                'order_id'           => $order_id,
+                'store_id'           => '811676308751',
+                'timeStamp'          => $timestamp,
+                'client_request_id'  => $clientRequestId,
+                'payment_method'     => 'ADCB',
+                'transaction_ref'    => $order_id,
+                'order_status'       => 'pending',
+                'log_details'        => '',
+                'order_amount'       => $amount,
+                'transaction_status' => 'N',
+                'created_at'         => now(),
+                'updated_at'         => now(),
+                'no_of_items'        => 0,
+                'product_qty'        => 0,
+                'cart_details'       => '',
+                'raw_signature'      => $rawSignature,
+                'message_signature'  => $messageSignature,
+            ]);
+            
+            $curl = curl_init();
+            curl_setopt_array($curl, [
+                CURLOPT_URL => $this->base_url,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_TIMEOUT => 30,
+                CURLOPT_CUSTOMREQUEST => 'POST',
+                CURLOPT_POSTFIELDS => json_encode($requestBody, JSON_UNESCAPED_SLASHES),
+                CURLOPT_HTTPHEADER => [
+                    'Content-Type: application/json',
+                    "Api-Key: {$this->app_key}",
+                    "Client-Request-Id: $clientRequestId",
+                    "Timestamp: $timestamp",
+                    "Message-Signature: $messageSignature"
+                ],
+            ]);
+    
+            $response = curl_exec($curl);
+           
+            $httpCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+            curl_close($curl);
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB Wallet Checkout response: " . $response . PHP_EOL, 3, 'adcbWalletPaymentLog.txt');
+            // Handle response
+            if ($httpCode == 200 || $httpCode == 201) {
+                $responseData = json_decode($response, true);
+                if (!empty($responseData['checkout']['checkoutId']) && !empty($responseData['checkout']['redirectionUrl'])) {
+                    $checkout = $responseData['checkout'];
+    
+                    DB::table('adcb_wallet_payment_transactions')
+                        ->where('transaction_ref', $order_id)
+                        ->update([
+                            'checkout_url' => $checkout['redirectionUrl'],
+                            'checkout_id' => $checkout['checkoutId']
+                        ]);
+    
+                    session()->put('adcb_checkout_Id', $checkout['checkoutId']);
+                    session()->put('adcb_order_id', $order_id);
+                
+                    return redirect($checkout['redirectionUrl']);
+                }
+    
+                Toastr::error('Invalid response from ADCB Wallet.');
+                return back();
+            }
+    
+            // Handle errors
+            session()->forget(['temp_wallet_order_id', 'temp_wallet_adcb_amount']);
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB Wallet Checkout error: " . $response . PHP_EOL, 3, 'adcbPaymentLog.txt');
+            Log::error("Hyperpay Checkout Error ($httpCode): " . $response);
+            Toastr::error($response);
+            return back();
+        } catch (\Exception $ex) {
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB Wallet Error Checkout error: " . $ex->getMessage() . PHP_EOL, 3, 'adcbPaymentLog.txt');
+            session()->forget(['temp_wallet_order_id','temp_wallet_adcb_amount']);
+            Log::error('ADCB Wallet Error Checkout Error: ' . $ex->getMessage());
+            return back()->withErrors($ex->getMessage());
+        }
+    }
+    
+    public function wallet_success_callback(){
+       
+        $ord_txn_id = session()->get('temp_wallet_order_id');
+        $tracking_id = $ord_txn_id;
+         
+        if (!$ord_txn_id) {
+            Toastr::error('Payment Failed');
+            return redirect()->route('wallet');
+        }
+        $order_id = session()->get('temp_wallet_order_id');
+        $order_status = 'Failed';
+        $txn_amount=DB::table('adcb_wallet_payment_transactions')
+            ->where('transaction_ref', $ord_txn_id)->first();
+        
+        $amount = session()->get('temp_wallet_adcb_amount');
+        
+        if(isset($txn_amount) &&  $txn_amount->order_amount == $amount){
+            $user = User::find($txn_amount->customer_id);
+            
+            $total_wallet_balance = $user->wallet_balance;
+            $balance = $total_wallet_balance + BackEndHelper::currency_to_usd($amount);
+            
+            User::where(['id'=>$user->id])->update(['wallet_balance'=>$balance]);
+            $dataa='ADCB_pay';
+            $ref_type='add_wallet';
+            $data=[];
+            array_push($data,[
+                'user_id' => $user->id,
+                'transaction_id' => $order_id,
+                'credit' => BackEndHelper::currency_to_usd($amount),
+                'debit' => 0.00,
+                'admin_bonus' => 0.00,
+                'balance' => $balance,
+                'transaction_type' => $ref_type,
+                'reference' => $dataa,
+                'created_at' => now(),
+                'updated_at' => now()
+            ]);
+            $user_wallet = WalletTransaction::insert($data);
+            
+            DB::table('adcb_wallet_payment_transactions')
+            ->where('transaction_ref', $ord_txn_id)
+            ->update([
+                'order_status' => 'confirmed',
+                'transaction_status' => 'Y',
+                'updated_at' => now(),
+                'log_details' => 'Payment Success'
+            ]);
+    
+            session()->forget(['temp_wallet_order_id', 'temp_wallet_adcb_amount']);
+            if (session('payment_mode') == 'app') {
+                return redirect()->route('payment-success');
+            }
+            Toastr::success('Payment Success..!');
+            return redirect()->route('wallet');
+        }else{
+            
+            $order_id = session()->get('temp_wallet_order_id');
+            $order_status = 'Failed';
+    
+            DB::table('adcb_wallet_payment_transactions')
+                ->where('transaction_ref', $ord_txn_id)
+                ->update([
+                    'order_status' => 'failed',
+                    'log_details' => 'Due to Amount Mismatched: ' . $amount,
+                    'transaction_status' => 'N',
+                    'updated_at' => now(),
+                ]);
+            
+            session()->forget(['temp_wallet_order_id', 'temp_wallet_adcb_amount']);
+            error_log("[" . date('Y-m-d H:i:s') . "] ADCB Wallet Checkout error: Due to Amount Mismatched: " .  $amount . PHP_EOL, 3, 'adcbPaymentLog.txt');
+            if (session('payment_mode') === 'app') {
+                return redirect()->route('payment-fail');
+            }
+            Toastr::error(translate('payment_failed'));
+            return redirect()->route('wallet');
+        }
+        Toastr::error(translate('payment_failed'));
+        return redirect()->route('wallet');
+        
+    }
+    
+    public function wallet_failure_callback(){
+        $ord_txn_id = session()->get('temp_wallet_order_id');
+        $tracking_id = $ord_txn_id;
+         
+        if (!$ord_txn_id) {
+            Toastr::error('Payment Failed');
+            return redirect()->route('wallet');
+        }
+        $order_id = session()->get('temp_wallet_order_id');
+        $order_status = 'Failed';
+        
+        DB::table('adcb_wallet_payment_transactions')
+            ->where('transaction_ref', $ord_txn_id)
+            ->update([
+                'order_status' => 'failed',
+                'log_details' => 'Payment Failure',
+                'transaction_status' => 'N',
+                'updated_at' => now(),
+            ]);
+        session()->forget(['temp_wallet_order_id', 'temp_wallet_adcb_amount']);
+
+        if (session('payment_mode') == 'app') {
+            return redirect()->route('payment-fail');
+        }
+
+        Toastr::error('Payment Failed');
+        return redirect()->route('wallet');
+    }
+    
+}
+
